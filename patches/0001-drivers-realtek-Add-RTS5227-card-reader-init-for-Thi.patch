@@ -1,0 +1,311 @@
+From 87407b5de7df47a0f3ac9f45b073bbba94384f9c Mon Sep 17 00:00:00 2001
+From: Michael Gogiashvili <gogiaschvili@protonmail.com>
+Date: Sun, 14 Jun 2026 02:13:38 +0200
+Subject: [PATCH 1/2] drivers/realtek: Add RTS5227 card reader init for
+ ThinkPad T440p
+
+The Realtek RTS5227 PCIe SD card reader on the ThinkPad T440p never
+works under coreboot: every SD command that expects a response ends in
+"rtsx_pci_send_cmd error -110" (timeout) in the Linux rtsx_pci driver.
+The Lenovo vendor UEFI firmware (GLET95WW 2.49) runs a DXE module
+(DxeRealtekCrcInit) after PCIe enumeration that coreboot omits. The
+sequence was reverse engineered from that firmware:
+
+* PCI config space vendor settings (PCR_SETTING_REG1 0x724 and REG2
+  0x814, bracketed by a write-enable in 0x817). The values are chip
+  version dependent: DUMMY_REG_RESET_0 (0xfe90) bits 3:0 report the IC
+  version; the vendor firmware programs the reverse-socket table
+  (0x724 = 0xbeff9fea, 0x814 = 0x4060 with bit 14 = reverse_socket)
+  for version > 2. The T440p reader reports version 4. Programming the
+  wrong table breaks card detect entirely (SD_EXIST never asserts).
+* Internal registers via the HAIMR window at BAR0 + 0x10: ASPM/clock
+  force controls, two PCIe PHY tunings (PHY 0x1e = 0x78eb, PHY 0x19 =
+  0xfe6c) and the card power path (PWD_SUSPEND_EN = 0xff,
+  PWR_GATE_CTRL = 0xf1) which the Linux rtsx_pci driver assumes the
+  firmware has set up.
+
+TEST=On a ThinkPad T440p (IC version 4), with this driver the
+previously dead reader logs in the coreboot console:
+  RTS5227: IC version 4 -> reverse socket table
+and Linux enumerates the card cleanly:
+  mmc0: new high speed SDXC card at address 0001
+  mmcblk0: mmc0:0001 [...] 1.95 TiB
+with zero -110 errors, across reboots and insert/remove cycles.
+
+Fixes: https://ticket.coreboot.org/issues/297
+Signed-off-by: Michael Gogiashvili <gogiaschvili@protonmail.com>
+Change-Id: I251328b401713b101893b490754fc4db7dabd293
+---
+ src/drivers/realtek/Kconfig          |  10 ++
+ src/drivers/realtek/Makefile.mk      |   3 +
+ src/drivers/realtek/rts5227.c        | 218 +++++++++++++++++++++++++++
+ src/mainboard/lenovo/haswell/Kconfig |   1 +
+ 4 files changed, 232 insertions(+)
+ create mode 100644 src/drivers/realtek/Kconfig
+ create mode 100644 src/drivers/realtek/Makefile.mk
+ create mode 100644 src/drivers/realtek/rts5227.c
+
+diff --git a/src/drivers/realtek/Kconfig b/src/drivers/realtek/Kconfig
+new file mode 100644
+index 0000000000..6a8e2337dd
+--- /dev/null
++++ b/src/drivers/realtek/Kconfig
+@@ -0,0 +1,10 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++config DRIVERS_REALTEK_RTS5227
++	bool
++	help
++	  Apply the vendor PHY/init sequence to the Realtek RTS5227/RTS5229 PCIe
++	  SD card reader after PCIe enumeration, replicating what the Lenovo DXE
++	  module DxeRealtekCrcInit does. Without it the controller's command
++	  engine times out on every SD command (rtsx_pci_send_cmd error -110) on
++	  some Lynx Point boards such as the ThinkPad T440p (coreboot issue #297).
+diff --git a/src/drivers/realtek/Makefile.mk b/src/drivers/realtek/Makefile.mk
+new file mode 100644
+index 0000000000..c4196e8ba2
+--- /dev/null
++++ b/src/drivers/realtek/Makefile.mk
+@@ -0,0 +1,3 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++ramstage-$(CONFIG_DRIVERS_REALTEK_RTS5227) += rts5227.c
+diff --git a/src/drivers/realtek/rts5227.c b/src/drivers/realtek/rts5227.c
+new file mode 100644
+index 0000000000..775169876c
+--- /dev/null
++++ b/src/drivers/realtek/rts5227.c
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Driver for the Realtek RTS5227/RTS5229 PCIe SD card reader.
++ *
++ * coreboot does not run the init sequence the Lenovo vendor UEFI firmware
++ * applies after PCIe enumeration, so on boards such as the ThinkPad T440p the
++ * in-kernel Linux rtsx_pci driver times out on every SD command
++ * ("rtsx_pci_send_cmd error -110"). This driver replicates that sequence
++ * (reverse engineered from the vendor firmware) from the device's .init phase:
++ *
++ *   - PCI config-space vendor settings the rtsx_pci driver reads back but never
++ *     writes (PCR_SETTING_REG1/REG2). The value set depends on the chip version
++ *     (DUMMY_REG_RESET_0 bits 3:0): the vendor firmware selects a "reverse
++ *     socket" table for version > 2, which the T440p reader (version 4)
++ *     requires -- the normal-socket values break card detect on it.
++ *   - internal registers via the HAIMR window (BAR0 + 0x10): clock/ASPM force
++ *     controls, two PCIe PHY tunings and the card power path (PWD_SUSPEND_EN,
++ *     PWR_GATE_CTRL), which the kernel driver assumes the firmware set up.
++ *
++ * Register names follow the Linux rtsx_pci driver.
++ */
++
++#include <console/console.h>
++#include <device/device.h>
++#include <device/mmio.h>
++#include <device/pci.h>
++#include <device/pci_def.h>
++#include <device/pci_ids.h>
++#include <device/pci_ops.h>
++#include <types.h>
++
++/*
++ * HAIMR: window into the chip's internal register file (BAR0 + 0x10).
++ * Bit 31 starts a transfer and is cleared by the chip when done (busy);
++ * bit 30 selects the direction (1 = write).
++ */
++#define RTSX_HAIMR		0x10
++#define  HAIMR_WRITE_START	0xc0000000	/* bit31 start | bit30 write */
++#define  HAIMR_READ_START	0x80000000	/* bit31 start (read)        */
++#define  HAIMR_BUSY		0x80000000	/* bit31: set while busy      */
++#define  HAIMR_POLL_MAX		1024
++
++/* Internal registers written by the vendor init sequence (names from Linux). */
++#define ASPM_FORCE_CTL		0xfe57
++#define PM_CLK_FORCE_CTL	0xfe58
++#define PHYRWCTL		0xfe3c
++#define  PHY_RWCTL_WRITE	0x81		/* start | write */
++#define  PHY_RWCTL_READ		0x80		/* start | read  */
++#define PHYDATA0		0xfe3d
++#define PHYDATA1		0xfe3e
++#define PHYADDR			0xfe3f
++#define PWR_GATE_CTRL		0xfe75
++#define PWD_SUSPEND_EN		0xfe76	/* PWD = power down */
++#define L1SUB_CONFIG1		0xfe8d
++#define DUMMY_REG_RESET_0	0xfe90	/* bits 3:0 = IC version */
++#define PETXCFG			0xff03	/* PCIe transmit config */
++
++/* PCIe-PHY registers/values the Lenovo firmware programs (defaults differ). */
++#define RTS5227_PHY_REG1	0x1e
++#define RTS5227_PHY_VAL1	0x78eb
++#define RTS5227_PHY_REG2	0x19
++#define RTS5227_PHY_VAL2	0xfe6c
++
++/*
++ * PCI config-space vendor settings, bracketed by a write-enable in 0x817
++ * (set 0x80, program, clear). Which value set applies depends on the chip
++ * version; without the unlock the registers silently ignore writes.
++ */
++#define PCR_SETTING_LOCK	0x817
++#define  PCR_UNLOCK		BIT(7)
++#define PCR_SETTING_REG1	0x724	/* dword */
++#define  PCR_SETTING_REG1_VAL		0xaeff9fea	/* version <= 2 */
++#define  PCR_SETTING_REG1_VAL_REV	0xbeff9fea	/* version > 2  */
++#define PCR_SETTING_REG2	0x814
++#define  PCR_SETTING_REG2_VAL		0x60	/* version <= 2, byte */
++#define  PCR_SETTING_REG2_VAL_REV	0x4060	/* version > 2, word: bit 14 = reverse_socket */
++
++static int rtsx_wait_haimr(uintptr_t bar)
++{
++	for (unsigned int i = 0; i < HAIMR_POLL_MAX; i++) {
++		if (!(read32p(bar + RTSX_HAIMR) & HAIMR_BUSY))
++			return 0;
++	}
++	return -1;
++}
++
++static int rtsx_write_masked(uintptr_t bar, u16 addr, u8 mask, u8 data)
++{
++	const u32 val = (addr & 0x3fff) << 16 | mask << 8 | data;
++	write32p(bar + RTSX_HAIMR, HAIMR_WRITE_START | val);
++	return rtsx_wait_haimr(bar);
++}
++
++static int rtsx_write(uintptr_t bar, u16 addr, u8 data)
++{
++	return rtsx_write_masked(bar, addr, 0xff, data);
++}
++
++static u8 rtsx_read(uintptr_t bar, u16 addr)
++{
++	write32p(bar + RTSX_HAIMR, HAIMR_READ_START | (addr & 0x3fff) << 16);
++	if (rtsx_wait_haimr(bar))
++		return 0;
++	return read32p(bar + RTSX_HAIMR) & 0xff;
++}
++
++static void rtsx_wait_phy(uintptr_t bar)
++{
++	for (unsigned int i = 0; i < HAIMR_POLL_MAX; i++) {
++		if (!(rtsx_read(bar, PHYRWCTL) & 0x80))
++			return;
++	}
++}
++
++static void rtsx_write_phy(uintptr_t bar, u8 addr, u16 val)
++{
++	rtsx_write(bar, PHYDATA0, val & 0xff);
++	rtsx_write(bar, PHYDATA1, val >> 8);
++	rtsx_write(bar, PHYADDR, addr);
++	rtsx_write(bar, PHYRWCTL, PHY_RWCTL_WRITE);
++	rtsx_wait_phy(bar);
++}
++
++static u16 rtsx_read_phy(uintptr_t bar, u8 addr)
++{
++	rtsx_write(bar, PHYADDR, addr);
++	rtsx_write(bar, PHYRWCTL, PHY_RWCTL_READ);
++	rtsx_wait_phy(bar);
++
++	u16 val = 0;
++	val |= rtsx_read(bar, PHYDATA0) << 0;
++	val |= rtsx_read(bar, PHYDATA1) << 8;
++	return val;
++}
++
++/* Clear Common Clock Configuration (LNKCTL bit 6), as the vendor firmware does. */
++static void disable_pcie_ccc(struct device *dev)
++{
++	const u16 cap = pci_find_capability(dev, PCI_CAP_ID_PCIE);
++	if (cap)
++		pci_and_config8(dev, cap + PCI_EXP_LNKCTL, ~PCI_EXP_LNKCTL_CCC);
++}
++
++static void rts5227_vendor_settings(struct device *dev, bool reverse_socket)
++{
++	pci_write_config8(dev, PCR_SETTING_LOCK, PCR_UNLOCK);
++	pci_write_config32(dev, PCR_SETTING_REG1, reverse_socket ?
++			   PCR_SETTING_REG1_VAL_REV : PCR_SETTING_REG1_VAL);
++	disable_pcie_ccc(dev);
++	if (dev->upstream && dev->upstream->dev)
++		disable_pcie_ccc(dev->upstream->dev);
++	if (reverse_socket)
++		pci_write_config16(dev, PCR_SETTING_REG2, PCR_SETTING_REG2_VAL_REV);
++	else
++		pci_write_config8(dev, PCR_SETTING_REG2, PCR_SETTING_REG2_VAL);
++	pci_write_config8(dev, PCR_SETTING_LOCK, 0x00);
++}
++
++static void rts5227_init(struct device *dev)
++{
++	struct resource *res = probe_resource(dev, PCI_BASE_ADDRESS_0);
++	if (!res) {
++		printk(BIOS_WARNING, "RTS5227: BAR0 unassigned, skipping init\n");
++		return;
++	}
++	const uintptr_t bar = (uintptr_t)res->base;
++
++	const u8 ic_version = rtsx_read(bar, DUMMY_REG_RESET_0) & 0x0f;
++
++	/*
++	 * The vendor firmware selects the vendor-settings table by the reported
++	 * IC version; version > 2 uses the "reverse socket" values. Replicate
++	 * that choice rather than second-guess it.
++	 */
++	const bool reverse_socket = ic_version > 2;
++	printk(BIOS_INFO, "RTS5227: IC version %u -> %s socket table\n",
++	       ic_version, reverse_socket ? "reverse" : "normal");
++
++	rts5227_vendor_settings(dev, reverse_socket);
++
++	/* Clock/ASPM force controls. */
++	rtsx_write_masked(bar, ASPM_FORCE_CTL, 0x13, 0x10);
++	rtsx_write_masked(bar, PETXCFG, 0x80, 0x80);
++	rtsx_write(bar, L1SUB_CONFIG1, 0x00);
++	rtsx_write(bar, PM_CLK_FORCE_CTL, 0x11);
++
++	/* PCIe PHY tunings the kernel driver cannot apply. */
++	rtsx_write_phy(bar, RTS5227_PHY_REG1, RTS5227_PHY_VAL1);
++	rtsx_write_phy(bar, RTS5227_PHY_REG2, RTS5227_PHY_VAL2);
++
++	/* Decisive for the dead-card symptom: power the card path. */
++	rtsx_write(bar, PWD_SUSPEND_EN, 0xff);
++	rtsx_write(bar, PWR_GATE_CTRL, 0xf1);
++
++	printk(BIOS_DEBUG, "RTS5227: PHY[0x%02x] = 0x%04x\n",
++	       RTS5227_PHY_REG1, rtsx_read_phy(bar, RTS5227_PHY_REG1));
++}
++
++static struct device_operations rts5227_ops = {
++	.read_resources		= pci_dev_read_resources,
++	.set_resources		= pci_dev_set_resources,
++	.enable_resources	= pci_dev_enable_resources,
++	.ops_pci		= &pci_dev_ops_pci,
++	.init			= rts5227_init,
++};
++
++static const unsigned short pci_device_ids[] = {
++	0x5227, /* RTS5227 PCI Express Card Reader */
++	0x5229, /* RTS5229 PCI Express Card Reader (same family) */
++	0
++};
++
++static const struct pci_driver realtek_cardreader __pci_driver = {
++	.ops		= &rts5227_ops,
++	.vendor		= PCI_VID_REALTEK,
++	.devices	= pci_device_ids,
++};
+diff --git a/src/mainboard/lenovo/haswell/Kconfig b/src/mainboard/lenovo/haswell/Kconfig
+index 2aa9ff154d..c23c6aaf8c 100644
+--- a/src/mainboard/lenovo/haswell/Kconfig
++++ b/src/mainboard/lenovo/haswell/Kconfig
+@@ -29,6 +29,7 @@ config BOARD_LENOVO_THINKPAD_T440P
+ 	select BOARD_LENOVO_HASWELL_COMMON
+ 	select INTEL_INT15
+ 	select H8_HAS_BAT_CHARGE_BEHAVIOUR
++	select DRIVERS_REALTEK_RTS5227
+ 
+ config BOARD_LENOVO_THINKPAD_W541
+ 	select BOARD_LENOVO_HASWELL_COMMON
+-- 
+2.47.3
+
